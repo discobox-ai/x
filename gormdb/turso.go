@@ -69,10 +69,7 @@ func openSyncedTurso(dsn string, cfg Config) (*Pools, error) {
 	writeSQLDB.SetMaxOpenConns(1)
 	writeSQLDB.SetMaxIdleConns(1)
 
-	gormCfg := &gorm.Config{}
-	if cfg.Logger != nil {
-		gormCfg.Logger = cfg.Logger
-	}
+	gormCfg := defaultGormConfig(cfg)
 
 	writeDB, err := gorm.Open(sqlite.Dialector{
 		DriverName: tursoLocalDriverName,

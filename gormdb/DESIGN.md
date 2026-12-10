@@ -16,6 +16,19 @@ transactions, and repository-level query behavior.
 - `TursoSync`: optional explicit sync controls for Turso Cloud synced local
   databases.
 
+Every backend opens its pools with one GORM config (`defaultGormConfig`). Its
+default logger, used when `Config.Logger` is nil, logs slow (over 200ms) and
+failed statements with placeholders in place of their bound values. It does not
+filter the driver's error text (a Postgres error can quote the value it
+rejected) or values formatted into the SQL string itself. A caller passing its
+own logger owns that choice for every statement but `DB.Scan`, below.
+
+GORM logs `DB.Scan` apart from that logger's settings: through
+`logger.Recorder`, whose process-wide `logger.RecorderParamsFilter` keeps bound
+values by default. `gormdb` sets that filter to drop them when it is imported,
+so `Scan` statements are logged without values in every process that uses
+`gormdb`, whichever logger each handle has.
+
 ## Backend Selection
 
 `Config.Driver` is authoritative when set. Otherwise `DetectDriver` infers the
