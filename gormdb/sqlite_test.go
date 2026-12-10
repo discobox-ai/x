@@ -134,6 +134,73 @@ func TestDefaultLoggerIgnoresRecordNotFound(t *testing.T) {
 	}
 }
 
+func TestDefaultLoggerLeavesBoundValuesOut(t *testing.T) {
+	type row struct {
+		ID   string `gorm:"primaryKey"`
+		Body string
+	}
+	const secret = "s3cret-row-contents"
+
+	output := captureStdout(t, func() {
+		pools, err := gormdb.Open(gormdb.Config{DSN: ":memory:"})
+		if err != nil {
+			t.Fatalf("open pools: %v", err)
+		}
+		defer func() {
+			if err := pools.Close(); err != nil {
+				t.Fatalf("close pools: %v", err)
+			}
+		}()
+		if err := pools.Write.AutoMigrate(&row{}); err != nil {
+			t.Fatalf("auto migrate: %v", err)
+		}
+		if err := pools.Write.Create(&row{ID: "a", Body: "first"}).Error; err != nil {
+			t.Fatalf("first insert: %v", err)
+		}
+		// A duplicate primary key fails, and the default logger logs the
+		// failed statement.
+		if err := pools.Write.Create(&row{ID: "a", Body: secret}).Error; err == nil {
+			t.Fatal("duplicate insert succeeded, want a constraint error")
+		}
+	})
+	if !strings.Contains(output, "INSERT INTO") {
+		t.Fatalf("default logger did not log the failed INSERT: %q", output)
+	}
+	if strings.Contains(output, secret) {
+		t.Fatalf("default logger output contains a bound value: %q", output)
+	}
+}
+
+// GORM logs Scan through logger.Recorder, apart from the logger's
+// ParameterizedQueries.
+func TestDefaultLoggerLeavesScanBoundValuesOut(t *testing.T) {
+	const secret = "s3cret-scan-value"
+
+	output := captureStdout(t, func() {
+		pools, err := gormdb.Open(gormdb.Config{DSN: ":memory:"})
+		if err != nil {
+			t.Fatalf("open pools: %v", err)
+		}
+		defer func() {
+			if err := pools.Close(); err != nil {
+				t.Fatalf("close pools: %v", err)
+			}
+		}()
+		var count int64
+		// The table does not exist, so the statement fails and is logged.
+		err = pools.Write.Raw("SELECT count(*) FROM missing WHERE id = ?", secret).Scan(&count).Error
+		if err == nil {
+			t.Fatal("scan of a missing table succeeded, want an error")
+		}
+	})
+	if !strings.Contains(output, "SELECT count(*) FROM missing") {
+		t.Fatalf("default logger did not log the failed scan: %q", output)
+	}
+	if strings.Contains(output, secret) {
+		t.Fatalf("default logger output contains a bound value: %q", output)
+	}
+}
+
 func captureStdout(t *testing.T, fn func()) string {
 	t.Helper()
 	oldStdout := os.Stdout

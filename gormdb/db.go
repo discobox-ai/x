@@ -1,5 +1,9 @@
 // Package gormdb opens GORM connection pools from a DSN, with the per-backend
 // settings each one wants.
+//
+// Importing gormdb sets GORM's process-wide logger.RecorderParamsFilter to
+// drop bound values, so DB.Scan statements are logged without them by every
+// GORM handle in the process, whatever its logger.
 package gormdb
 
 import (
@@ -54,8 +58,11 @@ type Config struct {
 	// TursoAuthToken is the bearer token used with TursoDatabaseURL.
 	TursoAuthToken string
 
-	// Logger is passed to both GORM pools. When nil, GORM's default logger is
-	// used.
+	// Logger is passed to both GORM pools. When nil, gormdb's default logger
+	// is used: it logs slow and failed statements at warn level, with
+	// placeholders in place of their bound values. Either way, DB.Scan
+	// statements reach the logger already without their bound values (see
+	// the package doc).
 	Logger logger.Interface
 }
 
@@ -261,6 +268,22 @@ func openPostgres(dsn string, cfg Config) (*Pools, error) {
 	return &Pools{Write: writeDB, Read: readDB, Driver: DriverPostgres}, nil
 }
 
+// GORM logs DB.Scan through logger.Recorder, which renders the statement with
+// the process-wide RecorderParamsFilter, not the logger's ParameterizedQueries,
+// and hands the logger the finished text. GORM's default keeps the bound
+// values; importing gormdb drops them, for every logger in the process. It is
+// set in init, before any handle exists: assigning it later would race
+// statements already running.
+func init() {
+	logger.RecorderParamsFilter = func(_ context.Context, sql string, _ ...any) (string, []any) {
+		return sql, nil
+	}
+}
+
+// defaultGormConfig is the GORM config every pool opens with. With no
+// Config.Logger it logs slow and failed statements with placeholders in place
+// of their bound values. It does not filter the driver's error text, nor
+// values formatted into the SQL string itself.
 func defaultGormConfig(cfg Config) *gorm.Config {
 	gormCfg := &gorm.Config{}
 	if cfg.Logger != nil {
@@ -270,6 +293,7 @@ func defaultGormConfig(cfg Config) *gorm.Config {
 			SlowThreshold:             200 * time.Millisecond,
 			LogLevel:                  logger.Warn,
 			IgnoreRecordNotFoundError: true,
+			ParameterizedQueries:      true,
 			Colorful:                  true,
 		})
 	}
