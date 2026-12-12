@@ -133,6 +133,11 @@ func TestSQLiteBindsTimesInUTC(t *testing.T) {
 			if !got.Due.Equal(hourAgo) || got.Optional == nil || !got.Optional.Equal(now) || !got.Deleted.Time.Equal(deleted.Time) {
 				t.Errorf("read back %+v, want the instants written", got)
 			}
+			// In UTC, whatever zone the caller wrote it in: a caller that
+			// formats a time it reads prints it in UTC.
+			if got.Optional.Location() != time.UTC || got.Deleted.Time.Location() != time.UTC {
+				t.Errorf("read back in %s and %s, want UTC", got.Optional.Location(), got.Deleted.Time.Location())
+			}
 		})
 	}
 }

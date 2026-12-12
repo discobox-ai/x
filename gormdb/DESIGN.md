@@ -54,16 +54,34 @@ below `.` and every digit, so two times compare in instant order within one
 second too. Turso's own RFC 3339 form ends in `Z`, which sorts above the
 digits, so `gormdb` does not let the Turso driver format times itself.
 
+Both drivers read `+00:00` text back as a time in UTC. A time stored in a
+local zone used to read back at its offset, so a caller that formats or
+marshals a time it reads now prints it in UTC. A `date` read back east of UTC
+can print as the day before the one written.
+
 Rows written before a database's pools bound times in UTC still hold their
 old text. Against a UTC argument such a row compares by wall clock: early on a
 host west of UTC (a stored `10:00-07:00` is due at 10:00Z), late on one east
 of it. `RewriteTimesUTC` rewrites every stored time that names a zone to UTC
 text in `TimeFormat`, in every column declared `datetime`, `timestamp` or
-`date`. A caller owns its schema, so it calls `RewriteTimesUTC` itself, on
-every start, once its tables exist and before anything compares times. A
-database already rewritten costs one scan of each time column. It pages each
-table by its rowid, so it skips a WITHOUT ROWID table: a caller with one
-rewrites that table's times itself.
+`date`. It is a method of `Pools`, which knows the backend, whether a pool is
+synced, and which pool writes. A caller owns its schema, so it calls
+`RewriteTimesUTC` itself, on every start, once its tables exist and before
+anything compares times. A database already rewritten costs one scan of each
+time column. It pages each table by its rowid, from the smallest there is, so
+it skips a WITHOUT ROWID table: a caller with one rewrites that table's times
+itself.
+
+Each page is read and rewritten in one transaction on the write pool, so a
+write between the read and the rewrite is never overwritten. On SQLite the
+transaction begins `IMMEDIATE` (`_txlock=immediate`), which holds every other
+writer off. The Turso driver ignores `_txlock` and begins a plain `BEGIN`;
+there the write pool's single connection holds this process's other writers
+off, which is one reason the local Turso write pool keeps one connection.
+
+The rewrite is one way. A binary from before it binds times in its own zone,
+or in Turso's RFC 3339 form, and compares them wrongly against rewritten text
+again, so a caller cannot roll back past the release that first runs it.
 
 A local Turso database written before needs the rewrite on every host, UTC
 included. The Turso driver stored `2026-12-12T10:00:00Z`, and a bound time is
@@ -73,7 +91,10 @@ stays live until the next UTC day.
 
 Synced Turso Cloud pools are not wrapped: `tursogo` returns a finished
 `*sql.DB` and does not export its connector. A caller that opens one binds its
-times as UTC text in `TimeFormat` itself. Postgres needs no wrapper, since
+times as UTC text in `TimeFormat` itself. `RewriteTimesUTC` refuses such a
+pool with `ErrNotUTCPool`. A synced pool binds RFC 3339 with a `T`, which
+sorts after every rewritten time of the same date, so rewriting its database
+would make deadlines pass early. Postgres needs no wrapper, since
 `timestamptz` compares instants.
 
 ## Backend Selection
