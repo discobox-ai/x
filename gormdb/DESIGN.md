@@ -4,7 +4,10 @@
 
 `gormdb` is the shared database opener for Discobox components that use GORM.
 It owns backend detection, GORM dialector selection, and read/write `*gorm.DB`
-pool construction. Callers provide `Config`; callers own schema migration,
+pool construction. On SQLite and local Turso it also owns how a time is
+stored, as UTC text in `TimeFormat`, and `RewriteTimesUTC`, which rewrites
+times stored in any other form (see Times in UTC). Callers provide `Config`;
+callers own schema migration, including when to call `RewriteTimesUTC`,
 transactions, and repository-level query behavior.
 
 `Open` returns a `Pools` value with:
@@ -28,6 +31,50 @@ GORM logs `DB.Scan` apart from that logger's settings: through
 values by default. `gormdb` sets that filter to drop them when it is imported,
 so `Scan` statements are logged without values in every process that uses
 `gormdb`, whichever logger each handle has.
+
+## Times in UTC
+
+SQLite has no time type. The SQLite and Turso drivers store a bound
+`time.Time` as text in the value's own zone, and SQL compares that text as
+text. Two times made in different zones then compare by their wall clocks.
+A UTC deadline compared with a local `time.Now()` is not due until the local
+clock reads the UTC time.
+
+Every SQLite and local Turso connection that `gormdb` opens binds each time as
+UTC text in `TimeFormat` (`utc.go`). The pools are opened on a
+`driver.Connector` that wraps the driver's own. Its connections convert every
+`time.Time` argument in `CheckNamedValue`, after the default conversion has
+resolved `Valuer`s and pointers. The conversion is in the connection, so it
+covers model fields, `Where` and `Exec` arguments, prepared statements,
+transactions, and `gorm.DB.Connection`.
+
+`TimeFormat` is the SQLite driver's own format, and both drivers read it back
+as a time. Its fraction drops trailing zeros, and the `+00:00` after it sorts
+below `.` and every digit, so two times compare in instant order within one
+second too. Turso's own RFC 3339 form ends in `Z`, which sorts above the
+digits, so `gormdb` does not let the Turso driver format times itself.
+
+Rows written before a database's pools bound times in UTC still hold their
+old text. Against a UTC argument such a row compares by wall clock: early on a
+host west of UTC (a stored `10:00-07:00` is due at 10:00Z), late on one east
+of it. `RewriteTimesUTC` rewrites every stored time that names a zone to UTC
+text in `TimeFormat`, in every column declared `datetime`, `timestamp` or
+`date`. A caller owns its schema, so it calls `RewriteTimesUTC` itself, on
+every start, once its tables exist and before anything compares times. A
+database already rewritten costs one scan of each time column. It pages each
+table by its rowid, so it skips a WITHOUT ROWID table: a caller with one
+rewrites that table's times itself.
+
+A local Turso database written before needs the rewrite on every host, UTC
+included. The Turso driver stored `2026-12-12T10:00:00Z`, and a bound time is
+now `2026-12-12 15:00:00+00:00`. A stored `T` sorts above the bound space, so
+an old row compares later than any bound time on the same date: an expiry
+stays live until the next UTC day.
+
+Synced Turso Cloud pools are not wrapped: `tursogo` returns a finished
+`*sql.DB` and does not export its connector. A caller that opens one binds its
+times as UTC text in `TimeFormat` itself. Postgres needs no wrapper, since
+`timestamptz` compares instants.
 
 ## Backend Selection
 
