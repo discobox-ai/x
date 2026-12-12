@@ -2,7 +2,8 @@
 
 `gormdb` opens GORM connection pools for the database backends used by Discobox.
 
-The public API is intentionally a single generic opener:
+The public API is a generic opener and, for SQLite and local Turso, a rewrite
+of stored times to UTC. Open the pools from a DSN:
 
 ```go
 pools, err := gormdb.Open(gormdb.Config{DSN: "sqlite3://app.db"})
@@ -37,6 +38,20 @@ Accepted SQLite DSNs:
 - `sqlite://app.db`
 - `sqlite3://app.db`
 - `:memory:`
+
+SQLite and local Turso pools bind every time as UTC text in `TimeFormat`, so
+SQL compares stored times as instants. A database written before this can hold
+times with another offset. Call `RewriteTimesUTC` on every start, once the
+tables exist and before anything compares times:
+
+```go
+if _, err := gormdb.RewriteTimesUTC(ctx, pools.Write); err != nil {
+    return err
+}
+```
+
+It does nothing on Postgres, and finds nothing to do once a database is
+rewritten.
 
 ## Postgres
 

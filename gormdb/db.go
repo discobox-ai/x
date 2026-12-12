@@ -49,7 +49,9 @@ type Config struct {
 	ReadDSN string
 
 	// TursoDatabaseURL enables Turso Cloud sync when Driver is DriverTurso. It
-	// overrides any remote_url query parameter in DSN.
+	// overrides any remote_url query parameter in DSN. A synced pool binds
+	// times as the caller gives them: unlike every other SQLite-family pool,
+	// it does not convert them to UTC text in TimeFormat (see DESIGN.md).
 	TursoDatabaseURL string
 
 	// TursoRemoteURL is an alias for TursoDatabaseURL.
@@ -183,11 +185,13 @@ func openSQLiteWithDriver(dsn string, cfg Config, driverName string, driver Driv
 	if !isMemory {
 		writeParams = append(writeParams, "mode=rwc")
 	}
-	writeDB, err := gorm.Open(sqlite.Dialector{
-		DriverName: driverName,
-		DSN:        appendParams(baseDSN, writeParams),
-	}, gormCfg)
+	writeConn, err := utcDB(driverName, appendParams(baseDSN, writeParams))
 	if err != nil {
+		return nil, fmt.Errorf("failed to open %s write pool: %w", driver, err)
+	}
+	writeDB, err := gorm.Open(sqlite.Dialector{DriverName: driverName, Conn: writeConn}, gormCfg)
+	if err != nil {
+		_ = writeConn.Close()
 		return nil, fmt.Errorf("failed to open %s write pool: %w", driver, err)
 	}
 	writeSQLDB, err := writeDB.DB()
@@ -202,11 +206,14 @@ func openSQLiteWithDriver(dsn string, cfg Config, driverName string, driver Driv
 	}
 
 	readParams := append(basePragmas, "mode=ro", "_pragma=query_only(1)")
-	readDB, err := gorm.Open(sqlite.Dialector{
-		DriverName: driverName,
-		DSN:        appendParams(baseDSN, readParams),
-	}, gormCfg)
+	readConn, err := utcDB(driverName, appendParams(baseDSN, readParams))
 	if err != nil {
+		_ = closeDB(writeDB)
+		return nil, fmt.Errorf("failed to open %s read pool: %w", driver, err)
+	}
+	readDB, err := gorm.Open(sqlite.Dialector{DriverName: driverName, Conn: readConn}, gormCfg)
+	if err != nil {
+		_ = readConn.Close()
 		_ = closeDB(writeDB)
 		return nil, fmt.Errorf("failed to open %s read pool: %w", driver, err)
 	}
