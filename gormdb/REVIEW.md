@@ -24,3 +24,10 @@
   compares by its characters against the new one: Turso's `T` sorts above a
   space, so its old rows sorted after every new bound time of the same date.
   The change ships with a `RewriteTimesUTC` that reads the older form.
+- `RewriteTimesUTC` reads a page and rewrites it in one transaction on the
+  write pool, never a read outside it: a write between the two would be
+  overwritten with the row's old time. On SQLite `_txlock=immediate` holds
+  other writers off; the Turso driver ignores `_txlock`, so on local Turso it
+  is the write pool's one connection that does. Don't widen that pool or move
+  the read to another connection. It pages from the smallest rowid, not from
+  0, since a rowid can be 0 or below.

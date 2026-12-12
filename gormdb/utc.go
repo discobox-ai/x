@@ -70,8 +70,11 @@ func (c utcConnector) Driver() driver.Driver { return c.inner.Driver() }
 // time.Time argument to UTC text in TimeFormat. database/sql asks the
 // connection to check each argument of a statement it runs, prepared or not,
 // unless the driver's statement has a checker of its own; neither
-// SQLite-family driver gormdb opens has one. Every other method is the driver's own, and an optional
-// one the driver lacks answers as database/sql would without it.
+// SQLite-family driver gormdb opens has one. Every other method is the
+// driver's own, and an optional one the driver lacks answers as database/sql
+// would without it. It has no SessionResetter or Validator: neither driver
+// has one, and with them database/sql would keep a connection it now closes,
+// one a cancelled transaction left behind.
 type utcConn struct{ driver.Conn }
 
 func (c utcConn) CheckNamedValue(nv *driver.NamedValue) error {
@@ -153,18 +156,4 @@ func (c utcConn) Ping(ctx context.Context) error {
 		return p.Ping(ctx)
 	}
 	return nil
-}
-
-func (c utcConn) ResetSession(ctx context.Context) error {
-	if r, ok := c.Conn.(driver.SessionResetter); ok {
-		return r.ResetSession(ctx)
-	}
-	return nil
-}
-
-func (c utcConn) IsValid() bool {
-	if v, ok := c.Conn.(driver.Validator); ok {
-		return v.IsValid()
-	}
-	return true
 }

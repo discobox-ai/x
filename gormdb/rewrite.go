@@ -2,7 +2,9 @@ package gormdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -10,7 +12,13 @@ import (
 	"gorm.io/gorm"
 )
 
-// rewriteBatch is how many rows RewriteTimesUTC reads and rewrites in one
+// ErrNotUTCPool is RewriteTimesUTC refusing a synced Turso Cloud pool, which
+// binds times in its driver's own RFC 3339 form, not as UTC text in
+// TimeFormat. Rewritten text compares wrongly against that form: a "T" sorts
+// after every rewritten time of the same date, so a deadline would pass early.
+var ErrNotUTCPool = errors.New("rewrite times to UTC: a synced Turso pool does not bind times as UTC text in TimeFormat")
+
+// rewriteBatch is how many rows Pools.RewriteTimesUTC reads and rewrites in one
 // transaction.
 const rewriteBatch = 500
 
@@ -23,19 +31,28 @@ const rewriteBatch = 500
 // and so is text that is no time at all. It pages each table by its rowid,
 // so it skips a WITHOUT ROWID table, and one whose own columns take every
 // name of the rowid (rowid, _rowid_ and oid): a caller with such a table
-// rewrites its times itself.
+// rewrites its times itself. It writes through the write pool.
 //
 // A caller runs it once its tables exist and before anything compares times,
 // on every start: a database already rewritten costs one scan of each time
 // column. Before it runs, a row stored with a local offset compares by wall
 // clock against a UTC argument, early on a host west of UTC and late on one
 // east of it. It does nothing on Postgres, whose timestamptz compares
-// instants. It returns how many values it rewrote.
-func RewriteTimesUTC(ctx context.Context, db *gorm.DB) (int64, error) {
-	if db.Dialector.Name() != "sqlite" {
+// instants, and refuses a synced Turso Cloud pool with ErrNotUTCPool. It
+// returns how many values it rewrote.
+//
+// The rewrite is one way. A binary from before this one binds times in its
+// own zone, or Turso's RFC 3339, so on a rewritten database it compares
+// times wrongly again: it is not safe to roll back past the release that
+// first runs it.
+func (p *Pools) RewriteTimesUTC(ctx context.Context) (int64, error) {
+	switch {
+	case p.Driver == DriverPostgres:
 		return 0, nil
+	case p.TursoSync != nil:
+		return 0, ErrNotUTCPool
 	}
-	db = db.WithContext(ctx)
+	db := p.Write.WithContext(ctx)
 	var tables []struct {
 		Name string
 		SQL  string
@@ -99,28 +116,41 @@ func timeColumns(db *gorm.DB, table string) ([]string, string, error) {
 
 // rewriteColumn rewrites column's values that name a zone and are not UTC
 // text in TimeFormat. It pages by rowid, the name of the table's rowid,
-// since a value it leaves, one with no zone, still matches the filter.
+// since a value it leaves, one with no zone, still matches the filter. The
+// first page starts at the smallest rowid there is, so a row with a rowid of
+// 0 or below is not missed. Each page is read and rewritten in one
+// transaction on the write pool, so a write to a row between the read and the
+// rewrite is never overwritten with its old time. On SQLite the transaction
+// begins IMMEDIATE (_txlock=immediate), which holds every other writer off.
+// The Turso driver ignores _txlock and begins a plain BEGIN: there the write
+// pool's one connection is what holds this process's other writers off, so
+// the read must stay on that connection, in this transaction.
 func rewriteColumn(db *gorm.DB, table, column, rowid string) (int64, error) {
 	t, c := quoteIdent(table), quoteIdent(column)
-	query := fmt.Sprintf(`SELECT %[3]s AS id, CAST(%[2]s AS TEXT) AS value FROM %[1]s
-		WHERE %[3]s > ? AND typeof(%[2]s) = 'text' AND (%[2]s NOT LIKE '%%+00:00' OR substr(%[2]s, 11, 1) = 'T')
-		ORDER BY %[3]s LIMIT ?`, t, c, rowid)
+	page := func(op string) string {
+		return fmt.Sprintf(`SELECT %[3]s AS id, CAST(%[2]s AS TEXT) AS value FROM %[1]s
+		WHERE %[3]s %[4]s ? AND typeof(%[2]s) = 'text' AND (%[2]s NOT LIKE '%%+00:00' OR substr(%[2]s, 11, 1) = 'T')
+		ORDER BY %[3]s LIMIT ?`, t, c, rowid, op)
+	}
+	first, next := page(">="), page(">")
 	update := fmt.Sprintf(`UPDATE %s SET %s = ? WHERE %s = ?`, t, c, rowid)
 	var total int64
-	var after int64
+	query, after := first, int64(math.MinInt64)
 	for {
-		var rows []struct {
-			ID    int64
-			Value string
-		}
-		if err := db.Raw(query, after, rewriteBatch).Scan(&rows).Error; err != nil {
-			return total, err
-		}
-		if len(rows) == 0 {
-			return total, nil
-		}
-		after = rows[len(rows)-1].ID
+		var read int
 		err := db.Transaction(func(tx *gorm.DB) error {
+			var rows []struct {
+				ID    int64
+				Value string
+			}
+			if err := tx.Raw(query, after, rewriteBatch).Scan(&rows).Error; err != nil {
+				return err
+			}
+			read = len(rows)
+			if read == 0 {
+				return nil
+			}
+			after = rows[read-1].ID
 			for _, row := range rows {
 				at, ok := parseZonedTime(row.Value)
 				if !ok {
@@ -143,6 +173,10 @@ func rewriteColumn(db *gorm.DB, table, column, rowid string) (int64, error) {
 		if err != nil {
 			return total, err
 		}
+		if read == 0 {
+			return total, nil
+		}
+		query = next
 	}
 }
 

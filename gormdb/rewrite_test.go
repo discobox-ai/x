@@ -2,6 +2,7 @@ package gormdb_test
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -35,15 +36,20 @@ func TestRewriteTimesUTC(t *testing.T) {
 				5: "2026-12-12 17:00:00+00:00",
 				6: "2026-12-12 17:00:00",
 				7: "not a time",
+				// A rowid of 0 or below is paged too.
+				0:  "2026-12-12 10:00:00-07:00",
+				-5: "2026-12-12 10:00:00-07:00",
 			}
 			want := map[int]string{
-				1: "2026-12-12 17:00:00+00:00",
-				2: "2026-12-12 17:00:00.5+00:00",
-				3: "2026-12-12 17:00:00.25+00:00",
-				4: "2026-12-12 17:00:00.123+00:00",
-				5: "2026-12-12 17:00:00+00:00",
-				6: "2026-12-12 17:00:00",
-				7: "not a time",
+				0:  "2026-12-12 17:00:00+00:00",
+				-5: "2026-12-12 17:00:00+00:00",
+				1:  "2026-12-12 17:00:00+00:00",
+				2:  "2026-12-12 17:00:00.5+00:00",
+				3:  "2026-12-12 17:00:00.25+00:00",
+				4:  "2026-12-12 17:00:00.123+00:00",
+				5:  "2026-12-12 17:00:00+00:00",
+				6:  "2026-12-12 17:00:00",
+				7:  "not a time",
 			}
 			for id, text := range stored {
 				if err := db.Exec(`INSERT INTO "odd ""table""" (id, due, note) VALUES (?, ?, ?)`, id, text, text).Error; err != nil {
@@ -51,12 +57,12 @@ func TestRewriteTimesUTC(t *testing.T) {
 				}
 			}
 
-			n, err := gormdb.RewriteTimesUTC(ctx, db)
+			n, err := pools.RewriteTimesUTC(ctx)
 			if err != nil {
 				t.Fatalf("rewrite: %v", err)
 			}
-			if n != 4 {
-				t.Errorf("rewrote %d values, want 4", n)
+			if n != 6 {
+				t.Errorf("rewrote %d values, want 6", n)
 			}
 			for id, text := range want {
 				var due, note string
@@ -99,7 +105,7 @@ func TestRewriteTimesUTC(t *testing.T) {
 					t.Fatalf("%s: %v", stmt, err)
 				}
 			}
-			if n, err := gormdb.RewriteTimesUTC(ctx, db); err != nil || n != 1 {
+			if n, err := pools.RewriteTimesUTC(ctx); err != nil || n != 1 {
 				t.Fatalf("rewrite with a shadowed rowid and a WITHOUT ROWID table: rewrote %d (err %v), want 1", n, err)
 			}
 			for table, text := range wantTables {
@@ -112,9 +118,55 @@ func TestRewriteTimesUTC(t *testing.T) {
 				}
 			}
 
-			if n, err := gormdb.RewriteTimesUTC(ctx, db); err != nil || n != 0 {
+			if n, err := pools.RewriteTimesUTC(ctx); err != nil || n != 0 {
 				t.Errorf("a second rewrite rewrote %d values (err %v), want none", n, err)
 			}
 		})
 	}
+}
+
+// RewriteTimesUTC refuses a synced Turso Cloud pool, which binds times in its
+// driver's own RFC 3339 form: rewriting the stored times would make them
+// compare wrongly against the times that pool binds. On Postgres it does
+// nothing.
+func TestRewriteTimesUTCRefusesASyncedTursoPool(t *testing.T) {
+	opened, err := gormdb.Open(gormdb.Config{DSN: filepath.Join(t.TempDir(), "synced.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = opened.Close() })
+	db := opened.Write
+	if err := db.Exec(`CREATE TABLE timers (id INTEGER PRIMARY KEY, due DATETIME)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`INSERT INTO timers (id, due) VALUES (1, '2026-12-12T17:00:00Z')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	// A synced pool, as Open makes one: Turso, with its sync controls.
+	synced := &gormdb.Pools{Write: db, Read: db, Driver: gormdb.DriverTurso, TursoSync: noSync{}}
+	if _, err := synced.RewriteTimesUTC(context.Background()); !errors.Is(err, gormdb.ErrNotUTCPool) {
+		t.Fatalf("RewriteTimesUTC on a synced pool: %v, want ErrNotUTCPool", err)
+	}
+	var due string
+	if err := db.Raw(`SELECT CAST(due AS TEXT) FROM timers`).Row().Scan(&due); err != nil {
+		t.Fatal(err)
+	}
+	if due != "2026-12-12T17:00:00Z" {
+		t.Errorf("a refused rewrite changed due to %q", due)
+	}
+
+	postgres := &gormdb.Pools{Driver: gormdb.DriverPostgres}
+	if n, err := postgres.RewriteTimesUTC(context.Background()); n != 0 || err != nil {
+		t.Errorf("RewriteTimesUTC on Postgres = %d, %v; want nothing done", n, err)
+	}
+}
+
+// noSync is a synced pool's sync controls, never called.
+type noSync struct{}
+
+func (noSync) Pull(context.Context) (bool, error) { return false, nil }
+func (noSync) Push(context.Context) error         { return nil }
+func (noSync) Checkpoint(context.Context) error   { return nil }
+func (noSync) Stats(context.Context) (gormdb.TursoSyncStats, error) {
+	return gormdb.TursoSyncStats{}, nil
 }

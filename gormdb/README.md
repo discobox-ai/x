@@ -41,17 +41,23 @@ Accepted SQLite DSNs:
 
 SQLite and local Turso pools bind every time as UTC text in `TimeFormat`, so
 SQL compares stored times as instants. A database written before this can hold
-times with another offset. Call `RewriteTimesUTC` on every start, once the
+times with another offset. Call `Pools.RewriteTimesUTC` on every start, once the
 tables exist and before anything compares times:
 
 ```go
-if _, err := gormdb.RewriteTimesUTC(ctx, pools.Write); err != nil {
+if _, err := pools.RewriteTimesUTC(ctx); err != nil {
     return err
 }
 ```
 
 It does nothing on Postgres, and finds nothing to do once a database is
-rewritten.
+rewritten. It refuses a synced Turso Cloud pool, which binds times in its own
+RFC 3339 form, with `ErrNotUTCPool`. The rewrite is one way: an older binary
+compares times wrongly against rewritten text, so don't roll back past the
+release that first runs it.
+
+Times read back from SQLite and local Turso are in UTC, whatever zone they
+were written in, so a time you format or marshal prints in UTC.
 
 ## Postgres
 
