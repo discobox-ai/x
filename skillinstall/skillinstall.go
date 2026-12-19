@@ -24,7 +24,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/discobox-ai/x/flock"
+	"github.com/discobox-ai/x/filelock"
 	"github.com/discobox-ai/x/frontmatter"
 	"github.com/discobox-ai/x/fsdurable"
 	"github.com/discobox-ai/x/gitutil"
@@ -217,11 +217,14 @@ func Change(dir *os.Root, s Skill, install bool) (bool, error) {
 		return false, fmt.Errorf("bad skill name %q", s.Name)
 	}
 	if s.LockFile != "" {
-		release, err := flock.Lock(s.LockFile)
+		if err := os.MkdirAll(filepath.Dir(s.LockFile), 0o755); err != nil {
+			return false, err
+		}
+		lock, err := filelock.Acquire(s.LockFile)
 		if err != nil {
 			return false, err
 		}
-		defer release()
+		defer func() { _ = lock.Release() }()
 	}
 	name, previous := s.Name, "."+s.Name+previousSuffix
 	exists, owned, err := inspect(dir, name, s.Owns)

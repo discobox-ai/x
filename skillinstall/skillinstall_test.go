@@ -1,10 +1,9 @@
-//go:build !windows
-
 package skillinstall
 
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -116,6 +115,9 @@ func TestAStoppedInstallIsRecovered(t *testing.T) {
 }
 
 func TestOneDirectoryTwiceChangesOnce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a symlink needs a privilege on Windows")
+	}
 	dir := t.TempDir()
 	alias := filepath.Join(t.TempDir(), "alias")
 	if err := os.Symlink(dir, alias); err != nil {
