@@ -18,6 +18,7 @@ Discobox itself; each package stands alone and is useful outside it.
 | [`selection`](selection) | Mouse gestures over a cell grid turned into a text selection: drag, double-click for a word, triple-click for a line, block mode. Reports the spans to highlight and the text they hold; it draws nothing and touches no clipboard. |
 | [`sharedfile`](sharedfile) | The retry a file operation needs on Windows while another handle holds the file, for files shared between processes by renaming them into place. Elsewhere it is the call alone. |
 | [`shorttmp`](shorttmp) | A temporary directory short enough to hold a Unix socket, for tests that bind one. |
+| [`sse`](sse) | A server-sent events stream reader, and the heartbeat interval a server pings at and its readers time out on. |
 
 ## Versioning
 
