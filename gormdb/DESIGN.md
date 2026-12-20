@@ -6,7 +6,9 @@
 It owns backend detection, GORM dialector selection, and read/write `*gorm.DB`
 pool construction. On SQLite and local Turso it also owns how a time is
 stored, as UTC text in `TimeFormat`, and `RewriteTimesUTC`, which rewrites
-times stored in any other form (see Times in UTC). Callers provide `Config`;
+times stored in any other form (see Times in UTC). It also owns recognising a
+unique index's refusal of a write on each backend, `IsUniqueViolation` (see
+Unique Index Refusals). Callers provide `Config`;
 callers own schema migration, including when to call `RewriteTimesUTC`,
 transactions, and repository-level query behavior.
 
@@ -96,6 +98,37 @@ pool with `ErrNotUTCPool`. A synced pool binds RFC 3339 with a `T`, which
 sorts after every rewritten time of the same date, so rewriting its database
 would make deadlines pass early. Postgres needs no wrapper, since
 `timestamptz` compares instants.
+
+## Unique Index Refusals
+
+`IsUniqueViolation` (`unique.go`) reports whether an error is a given unique
+index refusing a write, on every backend `Open` selects. A caller maps that to
+its own answer, such as a conflict naming the taken value. Each backend's
+driver reports the refusal differently, and `gormdb` owns that list of
+drivers, so the check lives here.
+
+It decides by the driver's error code, never by the error's text alone:
+
+- Postgres: `*pgconn.PgError` with SQLSTATE `23505`, and `ConstraintName`
+  equal to the index's name as Postgres stores it. Postgres cuts a name
+  longer than 63 bytes when it creates the index and reports the cut name,
+  so `IsUniqueViolation` cuts the name it is given the same way
+  (`pgIdentifier`).
+- SQLite: `*sqlite.Error` with the extended result code
+  `SQLITE_CONSTRAINT_UNIQUE`. A primary key's refusal has its own code,
+  `SQLITE_CONSTRAINT_PRIMARYKEY`.
+- Local Turso: an error wrapping `tursogo.ErrTursoConstraint`, which covers
+  every kind of constraint.
+
+SQLite and Turso give no index name in a field. After the code, the column
+list in their message decides which index refused, and it must match the
+index's columns exactly. SQLite writes the columns as `t.a, t.b`. Turso
+writes them that way for an update, and as `t.(a, b)` for an insert.
+
+`IsUniqueViolation` needs the driver's own error, so `defaultGormConfig` keeps
+GORM's `TranslateError` off for every pool. With it on, GORM replaces the
+refusal with `gorm.ErrDuplicatedKey`, which names no index, and
+`IsUniqueViolation` answers false.
 
 ## Backend Selection
 

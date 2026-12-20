@@ -31,3 +31,17 @@
   is the write pool's one connection that does. Don't widen that pool or move
   the read to another connection. It pages from the smallest rowid, not from
   0, since a rowid can be 0 or below.
+- A unique index's refusal is recognised with `IsUniqueViolation`, by the
+  driver's error code. A backend added to `Open` is added to
+  `IsUniqueViolation` and to `uniqueBackends` in the same change. Why:
+  matching a refusal by its text alone missed local Turso's insert form
+  `t.(a, b)`, so a duplicate on Turso went unrecognised, and nothing tested
+  it (discobox-ai/discobox#2649).
+- `TestIsUniqueViolationNamesTheIndex` runs on SQLite and local Turso always,
+  and on Postgres only with `GORMDB_TEST_POSTGRES_DSN` set: run it with one
+  for any change to `unique.go`. Synced Turso is not opened by the test; its
+  connections are `tursogo`'s local ones (`driver_db.go`), so they return the
+  same `ErrTursoConstraint`.
+- `defaultGormConfig` never sets `TranslateError`. Why: GORM would replace a
+  unique refusal with `gorm.ErrDuplicatedKey`, and `IsUniqueViolation`, which
+  needs the driver's error, would answer false for every caller.
