@@ -64,8 +64,8 @@ func TestIsUniqueViolationNamesTheIndex(t *testing.T) {
 				return gormdb.IsUniqueViolation(err, slugIndex, table, "project_id", "name", "slug")
 			}
 
-			// An insert of a taken name: the name index refuses it first on
-			// every backend, so only it is named.
+			// An insert of a taken name: only the name index is violated, and
+			// the wider slug index must not read as it.
 			err := db.Exec("INSERT INTO " + table + " VALUES ('c', 'p', 'work', 'x')").Error
 			if err == nil || !isName(err) || isSlug(err) {
 				t.Fatalf("insert of a taken name: err = %v, name index %v, slug index %v; want the name index alone", err, isName(err), isSlug(err))
@@ -84,6 +84,36 @@ func TestIsUniqueViolationNamesTheIndex(t *testing.T) {
 			if err == nil || !gormdb.IsUniqueViolation(err, longIndex, table, "project_id", "slug") || isName(err) {
 				t.Fatalf("insert of a taken slug: err = %v, want the long-named index alone", err)
 			}
+			// An index on an expression: SQLite names it by its name, Turso
+			// by the expression as it prints it, Postgres by its name.
+			exprTable := table + "_expr"
+			exprIndex := "idx_" + exprTable + "_project_lower_name"
+			for _, statement := range []string{
+				"CREATE TABLE " + exprTable + " (id text PRIMARY KEY, project_id text, name text)",
+				"CREATE UNIQUE INDEX " + exprIndex + " ON " + exprTable + " (project_id, lower(name))",
+				"INSERT INTO " + exprTable + " VALUES ('a', 'p', 'Work')",
+				"INSERT INTO " + exprTable + " VALUES ('b', 'p', 'play')",
+			} {
+				if err := db.Exec(statement).Error; err != nil {
+					t.Fatalf("%s: %v", statement, err)
+				}
+			}
+			t.Cleanup(func() { db.Exec("DROP TABLE " + exprTable) })
+			isExpr := func(err error) bool {
+				return gormdb.IsUniqueViolation(err, exprIndex, exprTable, "project_id", "lower(name)")
+			}
+			err = db.Exec("INSERT INTO " + exprTable + " VALUES ('c', 'p', 'work')").Error
+			if err == nil || !isExpr(err) || gormdb.IsUniqueViolation(err, nameIndex, exprTable, "project_id", "name") {
+				t.Fatalf("insert of a name taken in another case: err = %v, want the expression index alone", err)
+			}
+			err = db.Exec("UPDATE " + exprTable + " SET name = 'WORK' WHERE id = 'b'").Error
+			if err == nil || !isExpr(err) {
+				t.Fatalf("rename to a name taken in another case: err = %v, want the expression index", err)
+			}
+			if err := db.Exec("INSERT INTO " + exprTable + " VALUES ('a', 'p', 'other')").Error; err == nil || isExpr(err) {
+				t.Fatalf("insert of a taken id: err = %v, want not the expression index", err)
+			}
+
 			if isName(nil) {
 				t.Fatal("a nil error read as the name index")
 			}

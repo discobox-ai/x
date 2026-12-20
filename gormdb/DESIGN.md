@@ -120,10 +120,16 @@ It decides by the driver's error code, never by the error's text alone:
 - Local Turso: an error wrapping `tursogo.ErrTursoConstraint`, which covers
   every kind of constraint.
 
-SQLite and Turso give no index name in a field. After the code, the column
-list in their message decides which index refused, and it must match the
-index's columns exactly. SQLite writes the columns as `t.a, t.b`. Turso
-writes them that way for an update, and as `t.(a, b)` for an insert.
+SQLite and Turso give no index name in a field. After the code, their
+message decides which index refused:
+
+- SQLite names an index on plain columns by its columns, `t.a, t.b`, and an
+  index on an expression by its name, `index 'i'`.
+- Turso always names columns: `t.a, t.b` for an update and `t.(a, b)` for an
+  insert. It prints an expression as it parses it, such as `lower (name)`.
+
+The columns must match the index's exactly, compared without spaces. A caller
+passes an expression column as its index defines it, such as `lower(name)`.
 
 `IsUniqueViolation` needs the driver's own error, so `defaultGormConfig` keeps
 GORM's `TranslateError` off for every pool. With it on, GORM replaces the
