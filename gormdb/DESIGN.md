@@ -198,8 +198,9 @@ would hold the write lock against the process that does.
 
 **`Pools.Reclaim` is the owner's call.** The owner is the one long-lived
 process that migrates the schema. On a file in another mode, `Reclaim` runs
-the one `VACUUM` that converts it, then truncates the WAL. On a file in
-`INCREMENTAL` mode, it frees pages in passes:
+the one `VACUUM` that converts it, then truncates the WAL. When another
+connection keeps the WAL from being truncated, the log line that ends the
+conversion says so. On a file in `INCREMENTAL` mode, it frees pages in passes:
 
 - Each pass is one `IMMEDIATE` transaction. It frees at most 1,000 pages
   (`reclaimPassMax`), and is sized from how long the one before held the lock,
@@ -209,8 +210,22 @@ the one `VACUUM` that converts it, then truncates the WAL. On a file in
 - Between passes, the write lock and the write connection are free for 100 ms.
   SQLite's busy handler polls at intervals of up to that.
 
+**`Reclaim` ends with a checkpoint, which is what shortens the file.** In WAL
+mode, a commit that frees pages at the end of the database writes only the new
+length to the WAL. The file keeps its size until a checkpoint copies the whole
+WAL back, and SQLite runs one by itself only after 1,000 WAL pages. So
+`shrinkFile` compares the file's size on disk with the database's, and runs
+checkpoints until they agree, at most ten, 100 ms apart. They are `PASSIVE`,
+which waits for nobody. `TRUNCATE` and the others hold the write lock while they
+wait for readers, for up to the busy timeout. When a reader outlasts them all,
+`Reclaim` logs that the file keeps its size and returns no error. The next
+checkpoint that reaches the end of the WAL shortens the file. A later `Reclaim`
+tries again even with no page to free, because it compares the sizes.
+
 A `VACUUM` stops when its context ends only until SQLite starts to copy the
-result into the file. After that it runs to its end.
+result into the file. After that it runs to its end. The driver can also skip a
+statement whose context has ended and report no error, so `Reclaim` reads the
+mode after the `VACUUM` before it counts the file as converted.
 
 **`Reclaim` tries a conversion once for each `Open`.** After one that failed or
 was stopped, later calls on the same `Pools` do nothing, and the next start

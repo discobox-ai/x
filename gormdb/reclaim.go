@@ -2,12 +2,12 @@ package gormdb
 
 import (
 	"context"
-	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"time"
 
 	"gorm.io/gorm"
@@ -34,6 +34,10 @@ const (
 	// SQLite's busy handler polls at intervals of up to 100ms, so another
 	// process's writer could miss a shorter pause.
 	reclaimPause = 100 * time.Millisecond
+
+	// shrinkTries is how many checkpoints Reclaim runs, reclaimPause apart,
+	// for the one that shortens the file.
+	shrinkTries = 10
 )
 
 // Reclaim gives a SQLite database's file back the pages the database has
@@ -43,7 +47,10 @@ const (
 // Open creates a file in INCREMENTAL mode, and Reclaim frees its pages in
 // short passes, each its own transaction, until none is left. Between passes
 // it leaves the write lock and the write connection free, so other writers
-// wait for one pass at most.
+// wait for one pass at most. Then it checkpoints the WAL, which is what
+// shortens the file on disk. A read of an older state that lasts past
+// shrinkTries checkpoints puts that off to a later one, SQLite's own or the
+// next Reclaim's, and is logged.
 //
 // A file from before Open did that is converted, once, by a VACUUM. That
 // copies the live data, holds the write lock and the write connection until
@@ -75,14 +82,14 @@ func (p *Pools) Reclaim(ctx context.Context) error {
 		return nil
 	}
 	incremental, err := p.convertToIncremental(ctx)
-	if err != nil {
-		return fmt.Errorf("convert the SQLite file to incremental auto-vacuum: %w", err)
-	}
-	if !incremental {
-		return nil
+	if err != nil || !incremental {
+		return err
 	}
 	if err := p.freePages(ctx); err != nil {
 		return fmt.Errorf("give back the SQLite file's free pages: %w", err)
+	}
+	if err := p.shrinkFile(ctx); err != nil {
+		return fmt.Errorf("shorten the SQLite file: %w", err)
 	}
 	return nil
 }
@@ -93,25 +100,9 @@ func (p *Pools) Reclaim(ctx context.Context) error {
 // The WAL is truncated after, so the VACUUM's copy does not stay on disk
 // beside the file.
 func (p *Pools) convertToIncremental(ctx context.Context) (bool, error) {
-	db, err := p.Write.DB()
+	db := p.Write.WithContext(ctx)
+	tables, mode, err := readMode(db)
 	if err != nil {
-		return false, err
-	}
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer conn.Close()
-
-	// This reads the database before the mode is asked for: a connection
-	// opened before another one's VACUUM reports the old mode until its next
-	// read, and would convert the file again.
-	var tables int64
-	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master").Scan(&tables); err != nil {
-		return false, err
-	}
-	var mode int
-	if err := conn.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&mode); err != nil {
 		return false, err
 	}
 	if mode == autoVacuumIncremental {
@@ -120,35 +111,154 @@ func (p *Pools) convertToIncremental(ctx context.Context) (bool, error) {
 	if p.conversionTried.Swap(true) {
 		return false, nil
 	}
-
-	var file string
 	if tables > 0 {
-		if err := conn.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&file); err != nil {
-			return false, err
-		}
-		before, err := readFileSize(ctx, conn)
+		before, err := readFileSize(db)
 		if err != nil {
 			return false, err
 		}
-		log.Printf("gormdb: converting %s to incremental auto-vacuum: running VACUUM once over %s", file, before)
+		log.Printf("gormdb: converting %s to incremental auto-vacuum: running VACUUM once over %s", before.path, before)
 	}
-	if _, err := conn.ExecContext(ctx, "PRAGMA auto_vacuum = INCREMENTAL"); err != nil {
-		return false, err
+	if err := p.vacuumToIncremental(ctx); err != nil {
+		return false, fmt.Errorf("convert the SQLite file to incremental auto-vacuum: %w", err)
 	}
-	if _, err := conn.ExecContext(ctx, "VACUUM"); err != nil {
-		return false, fmt.Errorf("VACUUM, which needs free disk of up to twice the file's size: %w", err)
-	}
-	if _, err := conn.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-		return true, err
+
+	// The file is converted from here on, whatever becomes of its WAL.
+	done, err := checkpoint(db, "TRUNCATE")
+	if err != nil {
+		return true, fmt.Errorf("truncate the WAL after converting the SQLite file: %w", err)
 	}
 	if tables > 0 {
-		after, err := readFileSize(ctx, conn)
+		after, err := readFileSize(db)
 		if err != nil {
 			return true, err
 		}
-		log.Printf("gormdb: converted %s to incremental auto-vacuum: %s now", file, after)
+		wal := ""
+		if !done {
+			wal = "; its WAL keeps a copy until a later checkpoint, because another connection was reading or writing"
+		}
+		log.Printf("gormdb: converted %s to incremental auto-vacuum: %s now%s", after.path, after, wal)
 	}
 	return true, nil
+}
+
+// vacuumToIncremental sets the mode and runs the VACUUM that applies it.
+//
+// It takes a connection of its own, because the two must share one and a
+// VACUUM cannot run in a transaction. So a caller that watches the write
+// handle's statements does not see it, and convertToIncremental logs it.
+func (p *Pools) vacuumToIncremental(ctx context.Context) error {
+	db, err := p.Write.DB()
+	if err != nil {
+		return err
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, "PRAGMA auto_vacuum = INCREMENTAL")
+	if err == nil {
+		if _, err = conn.ExecContext(ctx, "VACUUM"); err != nil {
+			err = fmt.Errorf("VACUUM, which needs free disk of up to twice the file's size: %w", err)
+		}
+	}
+	if closeErr := conn.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+
+	// The driver can skip a statement whose context has ended and report no
+	// error, so ask whether the file was converted.
+	_, mode, err := readMode(p.Write.WithContext(context.WithoutCancel(ctx)))
+	if err != nil {
+		return err
+	}
+	if mode != autoVacuumIncremental {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("auto_vacuum is %d after the VACUUM", mode)
+	}
+	return nil
+}
+
+// readMode reads how many tables and indexes the database has, and its
+// auto_vacuum mode. The first is read first: a connection opened before
+// another one's VACUUM reports the old mode until its next read of the
+// database, and would convert the file again.
+func readMode(db *gorm.DB) (tables int64, mode int, err error) {
+	if err := db.Raw("SELECT COUNT(*) FROM sqlite_master").Scan(&tables).Error; err != nil {
+		return 0, 0, err
+	}
+	if err := db.Raw("PRAGMA auto_vacuum").Scan(&mode).Error; err != nil {
+		return 0, 0, err
+	}
+	return tables, mode, nil
+}
+
+// shrinkFile makes the file as short as its database. In WAL mode a commit
+// that frees pages at the end of the database writes only the new length to
+// the WAL, and the file keeps its size until a checkpoint copies the whole WAL
+// back.
+//
+// It asks for a PASSIVE checkpoint, which waits for nobody. The other kinds
+// hold the write lock while they wait for readers. A checkpoint that a reader
+// or a writer kept from the end of the WAL is tried again, shrinkTries times
+// in all.
+func (p *Pools) shrinkFile(ctx context.Context) error {
+	db := p.Write.WithContext(ctx)
+	for try := 1; ; try++ {
+		size, err := readFileSize(db)
+		if err != nil {
+			return err
+		}
+		info, err := os.Stat(size.path)
+		if err != nil {
+			return err
+		}
+		if info.Size() <= size.pages*size.pageSize {
+			return nil
+		}
+		if try > shrinkTries {
+			log.Printf("gormdb: %s keeps its size of %d MiB until a later checkpoint, because another connection is reading or writing: %s",
+				size.path, info.Size()>>20, size)
+			return nil
+		}
+		if try > 1 {
+			if err := pause(ctx); err != nil {
+				return err
+			}
+		}
+		if _, err := checkpoint(db, "PASSIVE"); err != nil {
+			return err
+		}
+	}
+}
+
+// checkpoint runs a WAL checkpoint of the given kind, and reports whether it
+// copied the whole WAL back. SQLite reports one that others kept from its end
+// in the row it answers, not as an error.
+func checkpoint(db *gorm.DB, kind string) (bool, error) {
+	var row struct {
+		Busy, Log, Checkpointed int64
+	}
+	if err := db.Raw("PRAGMA wal_checkpoint(" + kind + ")").Scan(&row).Error; err != nil {
+		return false, err
+	}
+	return row.Busy == 0 && row.Checkpointed == row.Log, nil
+}
+
+// pause waits for reclaimPause, or returns ctx's error when it ends first.
+func pause(ctx context.Context) error {
+	timer := time.NewTimer(reclaimPause)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // freePages gives back every free page of a file in INCREMENTAL mode, a pass
@@ -169,12 +279,8 @@ func (p *Pools) freePages(ctx context.Context) error {
 			return nil
 		}
 		limit = nextReclaimPass(limit, held)
-		timer := time.NewTimer(reclaimPause)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+		if err := pause(ctx); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -250,8 +356,10 @@ func nextReclaimPass(limit int, took time.Duration) int {
 	}
 }
 
-// fileSize is a SQLite database's pages, of which free are on its free list.
+// fileSize is a SQLite database's file and its pages, of which free are on its
+// free list.
 type fileSize struct {
+	path                  string
 	pages, free, pageSize int64
 }
 
@@ -259,14 +367,19 @@ func (s fileSize) String() string {
 	return fmt.Sprintf("%d MiB, %d MiB of it free", s.pages*s.pageSize>>20, s.free*s.pageSize>>20)
 }
 
-func readFileSize(ctx context.Context, conn *sql.Conn) (fileSize, error) {
+func readFileSize(db *gorm.DB) (fileSize, error) {
 	var size fileSize
-	for _, pragma := range []struct {
-		name string
-		into *int64
-	}{{"page_count", &size.pages}, {"freelist_count", &size.free}, {"page_size", &size.pageSize}} {
-		if err := conn.QueryRowContext(ctx, "PRAGMA "+pragma.name).Scan(pragma.into); err != nil {
-			return size, fmt.Errorf("read PRAGMA %s: %w", pragma.name, err)
+	for _, value := range []struct {
+		query string
+		into  any
+	}{
+		{"SELECT file FROM pragma_database_list WHERE name = 'main'", &size.path},
+		{"PRAGMA page_count", &size.pages},
+		{"PRAGMA freelist_count", &size.free},
+		{"PRAGMA page_size", &size.pageSize},
+	} {
+		if err := db.Raw(value.query).Scan(value.into).Error; err != nil {
+			return size, fmt.Errorf("%s: %w", value.query, err)
 		}
 	}
 	return size, nil

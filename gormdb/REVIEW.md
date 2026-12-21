@@ -61,3 +61,21 @@
 - A pass runs in a transaction of `Pools.Write`, never of its `*sql.DB`. Why:
   callers wrap that handle to log transactions that hold the write connection
   (discobox's `writePool`), and one begun under it is missing from that log.
+  `Reclaim`'s checkpoints and reads go through the handle too, so GORM's logger
+  reports a slow one. The `VACUUM` is the only exception. It cannot run in a
+  transaction, and `gorm.DB.Connection` takes a `*sql.Conn` that such a wrapper
+  does not see either. `Reclaim` logs its start and end itself.
+- No code runs `BEGIN` and `COMMIT` as plain statements. Use `Transaction` or
+  `BeginTx`. Why: the driver can skip a statement whose context has ended and
+  return no error. A skipped `COMMIT` leaves the pool's only write connection in
+  an open transaction, which holds the write lock.
+- A test that a file got shorter reads its size with `os.Stat` while the pools
+  are open. Why: `page_count` drops when a pass commits, and the file only at a
+  checkpoint. Closing the last connection also runs one, which hides a missing
+  one.
+- `Reclaim` checkpoints with `PASSIVE` after its passes. Why: `TRUNCATE` holds
+  the write lock while it waits for readers, and owners call `Reclaim` while
+  they serve. The one after a conversion is `TRUNCATE`, because the WAL then
+  holds a copy of the whole database.
+- Code that runs `PRAGMA wal_checkpoint` reads the row it answers. Why: SQLite
+  reports a checkpoint that another connection stopped there, not as an error.
