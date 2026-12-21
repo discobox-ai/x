@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -90,6 +91,12 @@ func TestReclaimConvertsAnExistingFileOnce(t *testing.T) {
 	var kept int64
 	if err := pools.Read.Raw("SELECT COUNT(*) FROM kept").Scan(&kept).Error; err != nil || kept != 1 {
 		t.Fatalf("%d rows kept, %v; want 1", kept, err)
+	}
+	if size := fileSize(t, path); size > 10*4096 {
+		t.Fatalf("the file has %d bytes after its conversion", size)
+	}
+	if size := fileSize(t, path+"-wal"); size != 0 {
+		t.Fatalf("the WAL keeps %d bytes of the VACUUM's copy", size)
 	}
 	if n := strings.Count(logged.String(), "running VACUUM once"); n != 1 {
 		t.Fatalf("logged %d conversions, want 1:\n%s", n, logged)
@@ -208,6 +215,134 @@ func TestReclaimGivesBackFreedPagesInPasses(t *testing.T) {
 	t.Logf("%d writes between passes, the slowest %s", between, slowest)
 }
 
+// The file itself is shorter when Reclaim returns, with its pools still open.
+// The free pages alone do not show that: they are gone from the database as
+// soon as a pass commits, and from the file only at a checkpoint.
+func TestReclaimShortensTheFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.db")
+	pools := openPools(t, path)
+	fillAndEmpty(t, pools.Write, 3000)
+	if err := pools.Write.Exec("PRAGMA wal_checkpoint(TRUNCATE)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if size := fileSize(t, path); size < 3000*4000 {
+		t.Fatalf("the file has %d bytes before Reclaim, want its free pages in it", size)
+	}
+	if err := pools.Reclaim(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if size := fileSize(t, path); size > 10*4096 {
+		t.Fatalf("the file has %d bytes after Reclaim, want a few pages", size)
+	}
+}
+
+// A read of an older state keeps a checkpoint from the end of the WAL. Reclaim
+// says so and returns, writers do not wait for that read, and the next Reclaim
+// shortens the file although no page is left to free.
+func TestReclaimLeavesTheFileToTheNextBesideAReader(t *testing.T) {
+	logged := captureLog(t)
+	path := filepath.Join(t.TempDir(), "app.db")
+	pools := openPools(t, path)
+	other := openPools(t, path)
+	fillAndEmpty(t, pools.Write, 3000)
+	if err := pools.Write.Exec("PRAGMA wal_checkpoint(TRUNCATE)").Error; err != nil {
+		t.Fatal(err)
+	}
+	reader := pools.Read.Begin()
+	if reader.Error != nil {
+		t.Fatal(reader.Error)
+	}
+	defer reader.Rollback()
+	pragma(t, reader, "page_count")
+	if err := reader.Exec("SELECT COUNT(*) FROM filler").Error; err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- pools.Reclaim(t.Context()) }()
+	var slowest time.Duration
+	for reclaiming := true; reclaiming; {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			reclaiming = false
+		default:
+			began := time.Now()
+			if err := other.Write.Exec("INSERT INTO filler VALUES (NULL)").Error; err != nil {
+				t.Fatal(err)
+			}
+			slowest = max(slowest, time.Since(began))
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if slowest > 2*time.Second {
+		t.Fatalf("a write waited %s for the reader", slowest)
+	}
+	if size := fileSize(t, path); size < 3000*4000 {
+		t.Fatalf("the file has %d bytes, want its old size while the reader is there", size)
+	}
+	if !strings.Contains(logged.String(), "until a later checkpoint") {
+		t.Fatalf("the file's old size is not logged:\n%s", logged)
+	}
+	if err := reader.Rollback().Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := pools.Reclaim(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if size := fileSize(t, path); size > 50*4096 {
+		t.Fatalf("the file has %d bytes after the next Reclaim, want a few pages", size)
+	}
+}
+
+// A reader during a conversion keeps its WAL. The file counts as converted,
+// and the log says the WAL stays.
+func TestReclaimReportsAWALItCouldNotTruncate(t *testing.T) {
+	logged := captureLog(t)
+	path := oldFile(t)
+	pools := openPools(t, path)
+	reader := pools.Read.Begin()
+	if reader.Error != nil {
+		t.Fatal(reader.Error)
+	}
+	defer reader.Rollback()
+	if err := reader.Exec("SELECT COUNT(*) FROM kept").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := pools.Reclaim(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if mode := pragma(t, pools.Write, "auto_vacuum"); mode != incremental {
+		t.Fatalf("auto_vacuum = %d, want %d", mode, incremental)
+	}
+	if !strings.Contains(logged.String(), "its WAL keeps a copy") {
+		t.Fatalf("the WAL left behind is not logged:\n%s", logged)
+	}
+}
+
+// A cancel at any point of a conversion leaves the write connection outside a
+// transaction, and never reports a file as converted that is not.
+func TestReclaimCanceledInAConversionLeavesThePoolUsable(t *testing.T) {
+	captureLog(t)
+	for i := range 60 {
+		pools := openPools(t, oldFile(t))
+		ctx, cancel := context.WithTimeout(t.Context(), time.Duration(i)*50*time.Microsecond)
+		err := pools.Reclaim(ctx)
+		cancel()
+		if mode := pragma(t, pools.Write, "auto_vacuum"); err == nil && mode != incremental {
+			t.Fatalf("Reclaim = nil with auto_vacuum %d", mode)
+		}
+		if err := pools.Write.Transaction(func(tx *gorm.DB) error {
+			return tx.Exec("INSERT INTO kept VALUES (2)").Error
+		}); err != nil {
+			t.Fatalf("a transaction after a canceled Reclaim: %v", err)
+		}
+		_ = pools.Close()
+	}
+}
+
 func TestReclaimStopsWithItsContext(t *testing.T) {
 	pools := openPools(t, filepath.Join(t.TempDir(), "app.db"))
 	fillAndEmpty(t, pools.Write, 6000)
@@ -317,6 +452,15 @@ func pragma(t *testing.T, db *gorm.DB, name string) int64 {
 		t.Fatalf("PRAGMA %s: %v", name, err)
 	}
 	return value
+}
+
+func fileSize(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Size()
 }
 
 func captureLog(t *testing.T) *bytes.Buffer {

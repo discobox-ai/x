@@ -73,10 +73,13 @@ if err := pools.Reclaim(ctx); err != nil {
 
 The first call on a file from an older release runs one `VACUUM`, which holds
 the write lock until it ends and needs free disk of up to twice the file's
-size. If that `VACUUM` fails, `Reclaim` does not try it
-again until the file is next opened. Later calls free pages in passes of at most 4 MiB, and other writers get
-in between them. Don't call it from a process that opens another's file. It
-does nothing on Postgres, Turso, or an in-memory database.
+size. If that `VACUUM` fails, `Reclaim` does not try it again until the file is
+next opened. Later calls free pages in passes of at most 4 MiB, and other
+writers get in between them. `Reclaim` then checkpoints the WAL, so the file is
+shorter on disk when it returns. A long read in another connection can put that
+off to a later checkpoint, which is logged. Don't call `Reclaim` from a process
+that opens another's file. It does nothing on Postgres, Turso, or an in-memory
+database.
 
 ## Postgres
 
