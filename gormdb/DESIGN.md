@@ -8,9 +8,10 @@ pool construction. On SQLite and local Turso it also owns how a time is
 stored, as UTC text in `TimeFormat`, and `RewriteTimesUTC`, which rewrites
 times stored in any other form (see Times in UTC). It also owns recognising a
 unique index's refusal of a write on each backend, `IsUniqueViolation` (see
-Unique Index Refusals). Callers provide `Config`;
-callers own schema migration, including when to call `RewriteTimesUTC`,
-transactions, and repository-level query behavior.
+Unique Index Refusals), and giving a SQLite file back its freed pages,
+`Reclaim` (see Reclaiming Free Pages). Callers provide `Config`;
+callers own schema migration, including when to call `RewriteTimesUTC` and
+`Reclaim`, transactions, and repository-level query behavior.
 
 `Open` returns a `Pools` value with:
 
@@ -175,6 +176,55 @@ In-memory SQLite reuses the write pool as the read pool because separate
 in-memory SQLite connections do not share state.
 
 SQLite ignores `Config.ReadDSN`; its read pool is derived from `Config.DSN`.
+
+## Reclaiming Free Pages
+
+SQLite keeps a page it frees in the file, for reuse, unless the file's
+`auto_vacuum` mode says otherwise. In `INCREMENTAL` mode, `PRAGMA
+incremental_vacuum` gives pages back when asked. `gormdb` creates each new file
+in that mode, and converts an existing one when its owner asks (`reclaim.go`).
+
+**A new file gets the mode as it is created.** The mode can change without a
+`VACUUM` only before the file's first page is written, and setting WAL mode
+writes it. So each connection of the write pool runs `prepareSQLiteWriter`,
+which sets `auto_vacuum` on a file with no page, and then `journal_mode`. It
+asks SQLite for the page count, so it needs no path from the DSN. A connection
+that finds pages does not set the mode, because on a file already in it that
+takes the write lock, and an open would wait for whatever writes the file.
+
+**`Open` never converts an existing file.** It cannot tell whether its caller
+owns the file. A short-lived helper or a read-only tool that ran a `VACUUM`
+would hold the write lock against the process that does.
+
+**`Pools.Reclaim` is the owner's call.** The owner is the one long-lived
+process that migrates the schema. On a file in another mode, `Reclaim` runs
+the one `VACUUM` that converts it, then truncates the WAL. On a file in
+`INCREMENTAL` mode, it frees pages in passes:
+
+- Each pass is one `IMMEDIATE` transaction. It frees at most 1,000 pages
+  (`reclaimPassMax`), and is sized from how long the one before held the lock,
+  toward 100 ms (`nextReclaimPass`). The wait for the lock is not counted.
+- The transaction goes through `Pools.Write`, so a caller that watches that
+  handle's transactions sees each pass.
+- Between passes, the write lock and the write connection are free for 100 ms.
+  SQLite's busy handler polls at intervals of up to that.
+
+A `VACUUM` stops when its context ends only until SQLite starts to copy the
+result into the file. After that it runs to its end.
+
+**`Reclaim` tries a conversion once for each `Open`.** After one that failed or
+was stopped, later calls on the same `Pools` do nothing, and the next start
+tries again. An owner calls `Reclaim` first where a held write lock does no
+harm, and later after each large delete, while it serves. Retried there, a
+conversion that keeps failing, on a full disk for one, would hold the write
+lock for a whole copy each time.
+
+`Reclaim` reads the database before it asks for the mode. A connection opened
+before another one's `VACUUM` reports the old mode until its next read.
+
+`Reclaim` logs a conversion before and after through the standard logger, and
+returns its errors for the caller to log. It does nothing on Postgres, Turso,
+or an in-memory database.
 
 ## Postgres Pool Pattern
 

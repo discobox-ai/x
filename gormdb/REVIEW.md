@@ -45,3 +45,19 @@
 - `defaultGormConfig` never sets `TranslateError`. Why: GORM would replace a
   unique refusal with `gorm.ErrDuplicatedKey`, and `IsUniqueViolation`, which
   needs the driver's error, would answer false for every caller.
+- `Open` runs no `VACUUM` and no `incremental_vacuum`, and sets `auto_vacuum`
+  only on a file with no page. Why: a program that only reads a file, or runs
+  briefly beside its owner, opens it the same way. Setting the pragma on a file
+  already in the mode takes the write lock, so the open waits for a writer.
+  `TestOpenDoesNotWaitForAWriter` covers an open and a reconnection.
+- `journal_mode` for a SQLite write connection stays in `prepareSQLiteWriter`,
+  after `auto_vacuum`, never in the write DSN. Why: WAL mode writes a new file's
+  first page, and `auto_vacuum` set after it does nothing until a `VACUUM`.
+- A pass of `Reclaim` keeps both bounds, the page cap and the time target.
+  Why: passes sized by time alone doubled until one freed 51,200 pages.
+- `Reclaim` begins at most one conversion for each `Open`. Why: owners call it
+  again while they serve, after deletes that others can cause. A failing
+  `VACUUM` retried there shuts out every other writer, each time.
+- A pass runs in a transaction of `Pools.Write`, never of its `*sql.DB`. Why:
+  callers wrap that handle to log transactions that hold the write connection
+  (discobox's `writePool`), and one begun under it is missing from that log.

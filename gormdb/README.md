@@ -61,6 +61,23 @@ release that first runs it.
 Times read back from SQLite and local Turso are in UTC, whatever zone they
 were written in, so a time you format or marshal prints in UTC.
 
+A SQLite file `gormdb` creates can give its freed pages back to the
+filesystem. The process that owns the file calls `Pools.Reclaim` once its
+migrations have run, and again after it deletes many rows:
+
+```go
+if err := pools.Reclaim(ctx); err != nil {
+    log.Printf("reclaim free pages: %v", err)
+}
+```
+
+The first call on a file from an older release runs one `VACUUM`, which holds
+the write lock until it ends and needs free disk of up to twice the file's
+size. If that `VACUUM` fails, `Reclaim` does not try it
+again until the file is next opened. Later calls free pages in passes of at most 4 MiB, and other writers get
+in between them. Don't call it from a process that opens another's file. It
+does nothing on Postgres, Turso, or an in-memory database.
+
 ## Postgres
 
 Postgres uses one pool for reads and writes by default:

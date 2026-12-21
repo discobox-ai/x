@@ -8,11 +8,14 @@ package gormdb
 
 import (
 	"context"
+	sqldriver "database/sql/driver"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/glebarez/sqlite"
@@ -77,6 +80,10 @@ type Pools struct {
 	// TursoSync is set for synced Turso databases. It is nil for SQLite,
 	// Postgres, and local-only Turso.
 	TursoSync TursoSync
+
+	// conversionTried is set once Reclaim has begun a conversion: these
+	// pools try one at most.
+	conversionTried atomic.Bool
 }
 
 // TursoSync exposes explicit sync operations for a Turso Cloud synced local
@@ -159,6 +166,9 @@ const JournalSizeLimit = 64 << 20
 // File-backed SQLite databases use separate pools: Write has one connection and
 // Read is read-only with multiple connections. In-memory databases reuse Write
 // for reads because separate in-memory SQLite connections do not share state.
+//
+// A new file is created in INCREMENTAL auto_vacuum mode. A file that exists
+// keeps its mode: Pools.Reclaim converts one, when its owner asks.
 func openSQLite(dsn string, cfg Config) (*Pools, error) {
 	return openSQLiteWithDriver(dsn, cfg, sqlite.DriverName, DriverSQLite, true)
 }
@@ -180,8 +190,8 @@ func openSQLiteWithDriver(dsn string, cfg Config, driverName string, driver Driv
 		baseDSN = "file:" + rawPath
 	}
 
+	const walPragma = "_pragma=journal_mode(WAL)"
 	basePragmas := []string{
-		"_pragma=journal_mode(WAL)",
 		"_pragma=busy_timeout(5000)",
 		"_pragma=foreign_keys(1)",
 		"_pragma=synchronous(NORMAL)",
@@ -190,11 +200,17 @@ func openSQLiteWithDriver(dsn string, cfg Config, driverName string, driver Driv
 
 	gormCfg := defaultGormConfig(cfg)
 
-	writeParams := append(basePragmas, "_txlock=immediate")
+	writeParams := append(slices.Clone(basePragmas), "_txlock=immediate")
 	if !isMemory {
 		writeParams = append(writeParams, "mode=rwc")
 	}
-	writeConn, err := utcDB(driverName, appendParams(baseDSN, writeParams))
+	var prepareWriter func(context.Context, sqldriver.Conn) error
+	if driver == DriverSQLite && !isMemory {
+		prepareWriter = prepareSQLiteWriter
+	} else {
+		writeParams = append([]string{walPragma}, writeParams...)
+	}
+	writeConn, err := utcDB(driverName, appendParams(baseDSN, writeParams), prepareWriter)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open %s write pool: %w", driver, err)
 	}
@@ -214,8 +230,9 @@ func openSQLiteWithDriver(dsn string, cfg Config, driverName string, driver Driv
 		return &Pools{Write: writeDB, Read: writeDB, Driver: driver}, nil
 	}
 
-	readParams := append(basePragmas, "mode=ro", "_pragma=query_only(1)")
-	readConn, err := utcDB(driverName, appendParams(baseDSN, readParams))
+	readParams := append([]string{walPragma}, basePragmas...)
+	readParams = append(readParams, "mode=ro", "_pragma=query_only(1)")
+	readConn, err := utcDB(driverName, appendParams(baseDSN, readParams), nil)
 	if err != nil {
 		_ = closeDB(writeDB)
 		return nil, fmt.Errorf("failed to open %s read pool: %w", driver, err)

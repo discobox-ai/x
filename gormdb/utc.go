@@ -22,8 +22,9 @@ import (
 // (gorm.DB.Connection).
 
 // utcDB opens a *sql.DB for driverName and dsn whose connections bind every
-// time.Time argument as UTC text in TimeFormat.
-func utcDB(driverName, dsn string) (*sql.DB, error) {
+// time.Time argument as UTC text in TimeFormat. prepare, when set, runs on each
+// new connection before it is used.
+func utcDB(driverName, dsn string, prepare func(context.Context, driver.Conn) error) (*sql.DB, error) {
 	// sql.Open only looks the driver up; it opens no connection.
 	probe, err := sql.Open(driverName, dsn)
 	if err != nil {
@@ -40,7 +41,7 @@ func utcDB(driverName, dsn string) (*sql.DB, error) {
 	} else {
 		inner = dsnConnector{driver: d, dsn: dsn}
 	}
-	return sql.OpenDB(utcConnector{inner: inner}), nil
+	return sql.OpenDB(utcConnector{inner: inner, prepare: prepare}), nil
 }
 
 // dsnConnector is the connector database/sql itself uses for a driver that
@@ -54,12 +55,21 @@ func (c dsnConnector) Connect(context.Context) (driver.Conn, error) { return c.d
 func (c dsnConnector) Driver() driver.Driver                        { return c.driver }
 
 // utcConnector hands database/sql connections that bind times in UTC.
-type utcConnector struct{ inner driver.Connector }
+type utcConnector struct {
+	inner   driver.Connector
+	prepare func(context.Context, driver.Conn) error
+}
 
 func (c utcConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	conn, err := c.inner.Connect(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if c.prepare != nil {
+		if err := c.prepare(ctx, conn); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
 	}
 	return utcConn{Conn: conn}, nil
 }
