@@ -25,9 +25,11 @@ pools, err := gormdb.Open(gormdb.Config{
 SQLite uses the same split-pool pattern as Discobot:
 
 - write pool: WAL, `busy_timeout(5000)`, `foreign_keys(1)`,
-  `synchronous(NORMAL)`, `_txlock=immediate`, one open connection
+  `synchronous(NORMAL)`, `journal_size_limit` (`JournalSizeLimit`, 64 MiB),
+  `_txlock=immediate`, one open connection
 - read pool: WAL, `busy_timeout(5000)`, `foreign_keys(1)`,
-  `synchronous(NORMAL)`, `mode=ro`, `query_only(1)`, multiple read connections
+  `synchronous(NORMAL)`, `journal_size_limit`, `mode=ro`, `query_only(1)`,
+  multiple read connections
 - in-memory SQLite reuses the write pool for reads
 
 Accepted SQLite DSNs:

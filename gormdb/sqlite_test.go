@@ -224,3 +224,28 @@ func captureStdout(t *testing.T, fn func()) string {
 	}
 	return string(output)
 }
+
+// Every connection of both SQLite pools bounds the WAL a checkpoint leaves
+// behind. Local Turso takes the same pragma and ignores it, so it is not
+// checked there.
+func TestOpenBoundsTheJournal(t *testing.T) {
+	ctx := context.Background()
+	pools, err := gormdb.Open(gormdb.Config{DSN: filepath.Join(t.TempDir(), "journal.db")})
+	if err != nil {
+		t.Fatalf("open pools: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := pools.Close(); err != nil {
+			t.Errorf("close pools: %v", err)
+		}
+	})
+	for pool, db := range map[string]*gorm.DB{"write": pools.Write, "read": pools.Read} {
+		var limit int64
+		if err := db.WithContext(ctx).Raw("PRAGMA journal_size_limit").Scan(&limit).Error; err != nil {
+			t.Fatalf("%s pool: journal_size_limit: %v", pool, err)
+		}
+		if limit != gormdb.JournalSizeLimit {
+			t.Fatalf("%s pool: journal_size_limit = %d, want %d", pool, limit, gormdb.JournalSizeLimit)
+		}
+	}
+}

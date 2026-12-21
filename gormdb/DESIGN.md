@@ -158,9 +158,18 @@ dialector/driver stack.
 File-backed SQLite databases use split pools:
 
 - Write pool: one open connection, WAL, `busy_timeout(5000)`,
-  `foreign_keys(1)`, `synchronous(NORMAL)`, `_txlock=immediate`, and `mode=rwc`.
+  `foreign_keys(1)`, `synchronous(NORMAL)`, `journal_size_limit`,
+  `_txlock=immediate`, and `mode=rwc`.
 - Read pool: multiple read connections, WAL, `busy_timeout(5000)`,
-  `foreign_keys(1)`, `synchronous(NORMAL)`, `mode=ro`, and `query_only(1)`.
+  `foreign_keys(1)`, `synchronous(NORMAL)`, `journal_size_limit`, `mode=ro`,
+  and `query_only(1)`.
+
+`journal_size_limit` is `JournalSizeLimit`, 64 MiB. SQLite's default is no
+limit, and a WAL file then keeps the size of the longest run of writes between
+two checkpoint resets. A database with a reader always open and steady writes
+grew one to 22 GB (discobox-ai/discobox#2650). The limit is on every connection
+because any of them, in any process that opens the file, can be the one that
+resets the WAL. Local Turso is given the same pragma and ignores it.
 
 In-memory SQLite reuses the write pool as the read pool because separate
 in-memory SQLite connections do not share state.
