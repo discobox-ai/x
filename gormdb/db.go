@@ -143,6 +143,14 @@ func CleanDSN(dsn string) string {
 	return dsn
 }
 
+// JournalSizeLimit is the size in bytes a SQLite WAL is truncated to when a
+// checkpoint resets it, set on every connection either pool opens. Local
+// Turso is given the same pragma and ignores it. Without a limit the file
+// keeps the size of the longest run of writes between two resets for good: a
+// database with a reader always open and a steady stream of writes kept a
+// 22 GB WAL for a few hundred rows.
+const JournalSizeLimit = 64 << 20
+
 // openSQLite opens SQLite read/write pools.
 //
 // Accepted DSN forms are raw paths, file: paths, sqlite:// paths, sqlite3://
@@ -177,6 +185,7 @@ func openSQLiteWithDriver(dsn string, cfg Config, driverName string, driver Driv
 		"_pragma=busy_timeout(5000)",
 		"_pragma=foreign_keys(1)",
 		"_pragma=synchronous(NORMAL)",
+		fmt.Sprintf("_pragma=journal_size_limit(%d)", JournalSizeLimit),
 	}
 
 	gormCfg := defaultGormConfig(cfg)
