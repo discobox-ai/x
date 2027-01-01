@@ -79,3 +79,13 @@
   holds a copy of the whole database.
 - Code that runs `PRAGMA wal_checkpoint` reads the row it answers. Why: SQLite
   reports a checkpoint that another connection stopped there, not as an error.
+- A Postgres pool's idle limit equals its open limit, and
+  `postgresMaxIdleTime` closes unused connections. Why: with an idle limit of
+  5, `database/sql` closed up to 20 connections after every burst and dialed
+  them again for the next one (discobox-ai/x#9). A higher `postgresMaxConns`
+  is checked against the default `max_connections` of 100, which several
+  servers share.
+- A test of a Postgres pool's limits compares them with literal numbers, on
+  both pools that `Open` returns. Why: a test that took its burst size from
+  the pool's own `MaxOpenConnections` opened no connection on a pool that was
+  never configured, where that value is 0, and passed.

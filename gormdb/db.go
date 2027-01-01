@@ -264,6 +264,15 @@ func openSQLiteWithDriver(dsn string, cfg Config, driverName string, driver Driv
 	return &Pools{Write: writeDB, Read: readDB, Driver: driver}, nil
 }
 
+const (
+	// postgresMaxConns is the most connections one Postgres pool opens, and
+	// the most it keeps idle.
+	postgresMaxConns = 25
+
+	// postgresMaxIdleTime is how long a Postgres connection stays open unused.
+	postgresMaxIdleTime = 5 * time.Minute
+)
+
 // openPostgres opens Postgres GORM pools.
 //
 // By default Write and Read point to the same pool. If cfg.ReadDSN is set, Read
@@ -279,7 +288,7 @@ func openPostgres(dsn string, cfg Config) (*Pools, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to open postgres write pool: %w", err)
 	}
-	if err := configureSQLPool(writeDB, 25, 5); err != nil {
+	if err := configurePostgresPool(writeDB); err != nil {
 		_ = closeDB(writeDB)
 		return nil, fmt.Errorf("failed to configure postgres write pool: %w", err)
 	}
@@ -291,7 +300,7 @@ func openPostgres(dsn string, cfg Config) (*Pools, error) {
 			_ = closeDB(writeDB)
 			return nil, fmt.Errorf("failed to open postgres read pool: %w", err)
 		}
-		if err := configureSQLPool(readDB, 25, 5); err != nil {
+		if err := configurePostgresPool(readDB); err != nil {
 			_ = closeDB(writeDB)
 			_ = closeDB(readDB)
 			return nil, fmt.Errorf("failed to configure postgres read pool: %w", err)
@@ -366,12 +375,19 @@ func closeDB(db *gorm.DB) error {
 	return sqlDB.Close()
 }
 
-func configureSQLPool(db *gorm.DB, maxOpenConns, maxIdleConns int) error {
+// configurePostgresPool sets the connection limits of one Postgres pool.
+//
+// The idle limit equals the open limit. With a lower idle limit, database/sql
+// closes the connections over it as soon as a burst of queries returns them,
+// and the next burst dials them again. postgresMaxIdleTime closes the
+// connections that later bursts do not use.
+func configurePostgresPool(db *gorm.DB) error {
 	sqlDB, err := db.DB()
 	if err != nil {
 		return err
 	}
-	sqlDB.SetMaxOpenConns(maxOpenConns)
-	sqlDB.SetMaxIdleConns(maxIdleConns)
+	sqlDB.SetMaxOpenConns(postgresMaxConns)
+	sqlDB.SetMaxIdleConns(postgresMaxConns)
+	sqlDB.SetConnMaxIdleTime(postgresMaxIdleTime)
 	return nil
 }

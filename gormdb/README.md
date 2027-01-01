@@ -86,9 +86,15 @@ database.
 Postgres uses one pool for reads and writes by default:
 
 - max open connections: 25
-- max idle connections: 5
+- max idle connections: 25
+- max idle time of a connection: 5 minutes
 
-If `Config.ReadDSN` is set, reads use a separate pool opened from `ReadDSN`.
+If `Config.ReadDSN` is set, reads use a separate pool opened from `ReadDSN`,
+with the same limits. A process then opens up to 50 connections.
+
+The `max_connections` of your PostgreSQL server must cover the pools of every
+process that connects to it. The PostgreSQL default leaves 97 connections for
+ordinary users, which is enough for three pools.
 
 ## Turso
 

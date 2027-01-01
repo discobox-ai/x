@@ -245,9 +245,34 @@ or an in-memory database.
 
 Postgres uses `gorm.io/driver/postgres`.
 
-By default, Postgres uses the same pool for reads and writes with 25 max open
-connections and 5 max idle connections. When `Config.ReadDSN` is set, `gormdb`
-opens a separate read pool from that DSN with the same connection limits.
+By default, Postgres uses the same pool for reads and writes. When
+`Config.ReadDSN` is set, `gormdb` opens a separate read pool from that DSN.
+`configurePostgresPool` gives each pool the same limits:
+
+- At most 25 open connections (`postgresMaxConns`).
+- At most 25 idle connections, the same number.
+- A connection that is unused for 5 minutes is closed (`postgresMaxIdleTime`).
+
+**The idle limit equals the open limit.** `database/sql` closes a returned
+connection at once when the pool already holds its limit of idle ones. The
+idle limit used to be 5, so a burst of 25 queries closed 20 connections, and
+the next burst dialed 20 new ones. Each new connection costs a PostgreSQL
+backend process and an authentication, and the query that needs the connection
+waits for both. A discobox server opened about 1.5 connections per second
+this way (discobox-ai/x#9).
+
+**The idle time closes the connections that a large burst leaves behind.**
+Without it, a process would keep the connections of its largest burst open
+until it exits. `database/sql` reuses the most recently returned connection
+first, so the connections that smaller bursts do not need stay unused and
+reach the idle time.
+
+**The open limit stays at 25 because several servers share one database.** A
+default PostgreSQL server has 97 connections for ordinary users:
+`max_connections` is 100, and 3 are reserved. Three servers with one pool each
+open at most 75. Four servers can open 100, which is over the limit. Two
+servers that also set `Config.ReadDSN` to the same PostgreSQL server can open
+100 too. Those deployments need a higher `max_connections`.
 
 ## Local Turso Pool Pattern
 
